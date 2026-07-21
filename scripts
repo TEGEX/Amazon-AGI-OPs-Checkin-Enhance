@@ -1,0 +1,646 @@
+// ==UserScript==
+// @name         ADS Ops Portal DA Status Highlighter + Status History v4.6.0
+// @namespace    http://tampermonkey.net/
+// @version      4.6.0
+// @description  Inline header filter/sort dropdowns with status highlighting and login-based sorting
+// @author       You
+// @match        https://checkin.products.annotation.amazon.dev/*
+// @match        https://*.products.annotation.amazon.dev/*
+// @grant        none
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    console.log('🚀 DA Status Highlighter v4.6.0 Starting...');
+
+    let isProcessing = false;
+    let headersInjected = false;
+    let currentFilters = {
+        delegatedEmployee: 'all',
+        status: 'all'
+    };
+
+    // Sort state
+    let sortDirection = 'none';
+    let loginColumnIndex = null;
+    let pendingReSort = false;
+
+    // Click Guard state
+    let suppressUntil = 0;
+
+    const CONFIG = {
+        colors: {
+            production: { background: 'rgba(144, 238, 144, 0.5)', border: '#32CD32' },
+            offline:    { background: 'rgba(169, 169, 169, 0.5)', border: '#808080' },
+            training:   { background: 'rgba(255, 255, 0, 0.5)',   border: '#FFD700' },
+            idle:       { background: 'rgba(255, 99, 71, 0.55)', border: '#FF0000' }
+        },
+        rowSelectors: [
+            'tr',
+            'tbody tr',
+            '[role="row"]',
+            'div[class*="row"]',
+            '.list-item',
+            '.table-row',
+            'li',
+            '[data-testid*="row"]'
+        ]
+    };
+
+    // ===== SCOPE HELPERS =====
+    function isInsideStatusHistoryContext(el) {
+        if (!el || typeof el.closest !== 'function') return false;
+        if (el.closest('[data-da-status-history-table="true"]')) return true;
+        let node = el;
+        let hops = 0;
+        while (node && hops < 8) {
+            if (node.getAttribute) {
+                const aria = (node.getAttribute('aria-label') || '').toLowerCase();
+                if (aria.includes('status history')) return true;
+            }
+            node = node.parentElement;
+            hops++;
+        }
+        return false;
+    }
+
+    // ===== DA STATUS FUNCTIONS =====
+    function normalizeText(text) {
+        return String(text || '')
+            .toLowerCase()
+            .replace(/[_-]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function isRedIdleStatus(text) {
+        const raw = String(text || '').toLowerCase();
+        const normalized = normalizeText(raw);
+        const compact = normalized.replace(/\s+/g, '');
+        if (
+            /(^|[^a-z])ind(?:\s|[_-])*idle(?:$|[^a-z])/.test(raw) ||
+            /\bind\s+idle\b/.test(normalized) ||
+            compact.includes('indidle')
+        ) {
+            return false;
+        }
+        return (
+            /(^|[^a-z])idle(?:\s|[_-])+no(?:\s|[_-])+data(?:$|[^a-z])/.test(raw) ||
+            /(^|[^a-z])idle(?:$|[^a-z])/.test(raw) ||
+            compact.includes('idlenodata')
+        );
+    }
+
+    function getStatusFromText(text) {
+        const normalizedText = normalizeText(text);
+        if (isRedIdleStatus(normalizedText)) return 'idle';
+        if (normalizedText.includes('production')) return 'production';
+        if (normalizedText.includes('offline')) return 'offline';
+        if (normalizedText.includes('training')) return 'training';
+        return 'none';
+    }
+
+    function getDelegatedEmployeeStatus(text) {
+        const lowerText = text.toLowerCase();
+        if (lowerText.includes('true')) return true;
+        if (lowerText.includes('false')) return false;
+        return null;
+    }
+
+    function isDataRow(row) {
+        const text = row.textContent || '';
+        if (text.trim().length < 10) return false;
+        if (isInsideStatusHistoryContext(row)) return false;
+        const hasDelegatedStatus = getDelegatedEmployeeStatus(text) !== null;
+        const hasDatePattern = /\d{4}-\d{2}-\d{2}/.test(text);
+        const hasTimePattern = /\d{2}:\d{2}/.test(text);
+        const hasStatusKeywords = text.toLowerCase().includes('production') ||
+                                 text.toLowerCase().includes('offline') ||
+                                 text.toLowerCase().includes('training');
+        const hasRedStatus = isRedIdleStatus(text);
+        return hasDelegatedStatus || hasDatePattern || hasTimePattern || hasStatusKeywords || hasRedStatus;
+    }
+
+    function getCurrentUserStatusRows() {
+        const rows = new Set();
+        const statusFields = document.querySelectorAll(
+            '[data-testid*="current-user-status"], ' +
+            '[data-testid*="currentUserStatus"], ' +
+            '[aria-label*="Current User Status" i]'
+        );
+        statusFields.forEach(field => {
+            const row = field.closest(
+                'tr, [role="row"], div[class*="row"], ' +
+                '.list-item, .table-row, li, ' +
+                '[data-testid*="row"]'
+            );
+            if (row && isDataRow(row)) {
+                rows.add(row);
+            }
+        });
+        return Array.from(rows);
+    }
+
+    function matchesFilters(row) {
+        const text = row.textContent || '';
+        const status = getStatusFromText(text);
+        const delegatedStatus = getDelegatedEmployeeStatus(text);
+        if (currentFilters.delegatedEmployee !== 'all') {
+            if (delegatedStatus === null) return false;
+            const filterDelegated = currentFilters.delegatedEmployee === 'true';
+            if (delegatedStatus !== filterDelegated) return false;
+        }
+        if (currentFilters.status !== 'all') {
+            if (status !== currentFilters.status) return false;
+        }
+        return true;
+    }
+
+    function highlightRows() {
+        if (isProcessing) {
+            console.log('⏳ Already processing, skipping...');
+            return { total: 0, visible: 0, hidden: 0, highlighted: 0 };
+        }
+        isProcessing = true;
+        console.log('🎨 Starting highlight process...');
+        let totalRows = 0, visibleRows = 0, hiddenRows = 0, highlightedRows = 0;
+        const rowsToProcess = new Set();
+        CONFIG.rowSelectors.forEach(selector => {
+            try {
+                document.querySelectorAll(selector).forEach(row => {
+                    if (isDataRow(row)) {
+                        rowsToProcess.add(row);
+                    }
+                });
+            } catch (error) {
+                console.warn(`⚠️ Selector failed: ${selector}`, error);
+            }
+        });
+        getCurrentUserStatusRows().forEach(row => {
+            rowsToProcess.add(row);
+        });
+        rowsToProcess.forEach(row => {
+            const text = row.textContent || '';
+            const status = getStatusFromText(text);
+            totalRows++;
+            row.style.backgroundColor = '';
+            row.style.borderLeft = '';
+            row.style.transition = '';
+            row.style.boxShadow = '';
+            row.style.display = '';
+            row.removeAttribute('data-da-highlighted');
+            row.removeAttribute('data-da-hidden');
+            row.removeAttribute('title');
+            if (matchesFilters(row)) {
+                row.style.display = '';
+                visibleRows++;
+                if (status !== 'none' && CONFIG.colors[status]) {
+                    const config = CONFIG.colors[status];
+                    row.style.backgroundColor = config.background;
+                    row.style.borderLeft = `4px solid ${config.border}`;
+                    row.style.transition = 'all 0.3s ease';
+                    row.style.boxShadow = '0 2px 4px rgba(0,0,0,0.1)';
+                    row.setAttribute('data-da-highlighted', status);
+                    highlightedRows++;
+                }
+                const tooltipText = [];
+                if (status !== 'none') {
+                    tooltipText.push(`DA Status: ${status.charAt(0).toUpperCase() + status.slice(1)}`);
+                }
+                const delegatedStatus = getDelegatedEmployeeStatus(text);
+                if (delegatedStatus !== null) {
+                    tooltipText.push(delegatedStatus ? 'Delegated' : 'Not Delegated');
+                }
+                if (tooltipText.length > 0) {
+                    row.setAttribute('title', tooltipText.join(' | '));
+                }
+            } else {
+                row.style.display = 'none';
+                row.setAttribute('data-da-hidden', 'true');
+                hiddenRows++;
+            }
+        });
+        const result = { total: totalRows, visible: visibleRows, hidden: hiddenRows, highlighted: highlightedRows };
+        console.log(`🎯 Results - Total: ${totalRows}, Visible: ${visibleRows}, Hidden: ${hiddenRows}, Highlighted: ${highlightedRows}`);
+        isProcessing = false;
+        return result;
+    }
+
+    // ===== STATUS HISTORY FUNCTIONS =====
+    function highlightStatusHistoryRows() {
+        const historyTables = document.querySelectorAll('[data-da-status-history-table="true"]');
+        historyTables.forEach(table => {
+            const historyRows = table.querySelectorAll('tbody tr, [role="row"]');
+            historyRows.forEach(row => {
+                const text = row.textContent || '';
+                const status = getStatusFromText(text);
+                if (status === 'none' || !CONFIG.colors[status]) return;
+                const config = CONFIG.colors[status];
+                row.style.backgroundColor = config.background;
+                row.style.borderLeft = `4px solid ${config.border}`;
+                row.style.transition = 'all 0.3s ease';
+                row.style.boxShadow = '0 2px 4px rgba(0,0,0,0.1)';
+                row.setAttribute('data-da-history-highlighted', status);
+                row.setAttribute('title', `DA Status: ${status.charAt(0).toUpperCase() + status.slice(1)}`);
+            });
+        });
+    }
+
+    function clearStatusHistoryHighlighting() {
+        const historyRows = document.querySelectorAll('[data-da-history-highlighted]');
+        historyRows.forEach(row => {
+            row.style.backgroundColor = '';
+            row.style.borderLeft = '';
+            row.style.transition = '';
+            row.style.boxShadow = '';
+            row.removeAttribute('data-da-history-highlighted');
+            row.removeAttribute('title');
+        });
+    }
+
+    function hideStatusHistoryColumns() {
+        let hiddenHeaders = 0, hiddenCells = 0;
+        const tables = document.querySelectorAll('table, [role="table"], .table, div[class*="table"]');
+        tables.forEach((table) => {
+            const headerText = Array.from(
+                table.querySelectorAll('th, td, [role="columnheader"], .header-cell, .column-header')
+            ).map(header => (header.textContent || '').toLowerCase().trim()).join(' | ');
+            const isStatusHistoryTable = /\bend\s*date\b/.test(headerText) || /\bend\s*time\b/.test(headerText);
+            if (!isStatusHistoryTable) return;
+            table.setAttribute('data-da-status-history-table', 'true');
+            const headerRows = table.querySelectorAll('thead tr, tr:first-child, [role="row"]:first-child, .header-row');
+            headerRows.forEach(headerRow => {
+                const headers = headerRow.querySelectorAll('th, td, [role="columnheader"], .header-cell, .column-header');
+                let endDateIndex = -1, endTimeIndex = -1;
+                headers.forEach((header, index) => {
+                    const headerText = (header.textContent || '').toLowerCase().trim();
+                    if (headerText.includes('end date')) endDateIndex = index;
+                    if (headerText.includes('end time')) endTimeIndex = index;
+                });
+                const columnGroups = table.querySelectorAll('colgroup');
+                columnGroups.forEach(group => {
+                    const columns = group.querySelectorAll('col');
+                    if (endDateIndex >= 0 && columns[endDateIndex]) {
+                        columns[endDateIndex].style.setProperty('display', 'none', 'important');
+                        columns[endDateIndex].setAttribute('data-da-hidden-column', 'end-date');
+                    }
+                    if (endTimeIndex >= 0 && columns[endTimeIndex]) {
+                        columns[endTimeIndex].style.setProperty('display', 'none', 'important');
+                        columns[endTimeIndex].setAttribute('data-da-hidden-column', 'end-time');
+                    }
+                });
+                if (endDateIndex >= 0 && headers[endDateIndex] && headers[endDateIndex].style.display !== 'none') {
+                    headers[endDateIndex].style.setProperty('display', 'none', 'important');
+                    headers[endDateIndex].setAttribute('data-da-hidden-column', 'end-date');
+                    hiddenHeaders++;
+                }
+                if (endTimeIndex >= 0 && headers[endTimeIndex] && headers[endTimeIndex].style.display !== 'none') {
+                    headers[endTimeIndex].style.setProperty('display', 'none', 'important');
+                    headers[endTimeIndex].setAttribute('data-da-hidden-column', 'end-time');
+                    hiddenHeaders++;
+                }
+                if (endDateIndex >= 0 || endTimeIndex >= 0) {
+                    const dataRows = table.querySelectorAll('tbody tr, tr:not(:first-child), [role="row"]:not(:first-child), .data-row');
+                    dataRows.forEach((row) => {
+                        const cells = row.querySelectorAll('td, th, [role="cell"], [role="gridcell"], .cell, .table-cell');
+                        if (endDateIndex >= 0 && cells[endDateIndex] && cells[endDateIndex].style.display !== 'none') {
+                            cells[endDateIndex].style.setProperty('display', 'none', 'important');
+                            cells[endDateIndex].setAttribute('data-da-hidden-column', 'end-date');
+                            hiddenCells++;
+                        }
+                        if (endTimeIndex >= 0 && cells[endTimeIndex] && cells[endTimeIndex].style.display !== 'none') {
+                            cells[endTimeIndex].style.setProperty('display', 'none', 'important');
+                            cells[endTimeIndex].setAttribute('data-da-hidden-column', 'end-time');
+                            hiddenCells++;
+                        }
+                    });
+                }
+            });
+            const rowsInTable = table.querySelectorAll('[data-da-hidden], [data-da-highlighted]');
+            rowsInTable.forEach(r => {
+                r.style.display = '';
+                r.style.backgroundColor = '';
+                r.style.borderLeft = '';
+                r.style.boxShadow = '';
+                r.removeAttribute('data-da-hidden');
+                r.removeAttribute('data-da-highlighted');
+                r.removeAttribute('title');
+            });
+        });
+        return { hiddenHeaders, hiddenCells };
+    }
+
+    function restoreStatusHistoryColumns() {
+        const hiddenElements = document.querySelectorAll('[data-da-hidden-column]');
+        let restored = 0;
+        hiddenElements.forEach(element => {
+            element.style.display = '';
+            element.removeAttribute('data-da-hidden-column');
+            restored++;
+        });
+        console.log(`🔄 Restored ${restored} Status History columns`);
+        return restored;
+    }
+
+    // ===== SORT ENGINE FUNCTIONS =====
+
+    function identifyLoginColumn(table) {
+        if (!table) return null;
+        const headerCells = table.querySelectorAll('th');
+        for (let i = 0; i < headerCells.length; i++) {
+            const text = (headerCells[i].textContent || '').trim().toLowerCase();
+            if (text.includes('login') || text.includes('user')) {
+                loginColumnIndex = i;
+                console.log(`🔍 Login column identified at index ${i} (text: "${headerCells[i].textContent.trim()}")`);
+                return i;
+            }
+        }
+        loginColumnIndex = null;
+        console.warn('⚠️ Login column not found in table headers');
+        return null;
+    }
+
+    function stampOriginalOrder(rows, startIndex) {
+        const rowArray = Array.from(rows);
+        for (let i = 0; i < rowArray.length; i++) {
+            rowArray[i].setAttribute('data-original-index', String(startIndex + i));
+        }
+        console.log(`📌 Stamped original order on ${rowArray.length} rows starting at index ${startIndex}`);
+    }
+
+    function restoreOriginalOrder(tbody) {
+        if (!tbody) return;
+        const rows = Array.from(tbody.querySelectorAll('tr[data-original-index]'));
+        if (rows.length === 0) return;
+        rows.sort((a, b) => {
+            const indexA = parseInt(a.getAttribute('data-original-index'), 10);
+            const indexB = parseInt(b.getAttribute('data-original-index'), 10);
+            return indexA - indexB;
+        });
+        rows.forEach(row => tbody.appendChild(row));
+        console.log(`🔄 Restored ${rows.length} rows to original order`);
+    }
+
+    function getLoginValue(row, colIndex) {
+        if (!row) return '';
+        const cells = row.querySelectorAll('td, th');
+        if (colIndex < 0 || colIndex >= cells.length) return '';
+        return (cells[colIndex].textContent || '').trim().toLowerCase();
+    }
+
+    function sortRows(tbody, loginColIndex, direction) {
+        if (!tbody) return;
+        if (direction === 'none') {
+            restoreOriginalOrder(tbody);
+            return;
+        }
+
+        const allRows = Array.from(tbody.querySelectorAll('tr'));
+        const visibleRows = allRows.filter(row => {
+            if (row.style.display === 'none') return false;
+            if (isInsideStatusHistoryContext(row)) return false;
+            return true;
+        });
+
+        if (visibleRows.length === 0) return;
+
+        visibleRows.sort((a, b) => {
+            const valA = getLoginValue(a, loginColIndex);
+            const valB = getLoginValue(b, loginColIndex);
+            const cmp = valA.localeCompare(valB);
+            return direction === 'desc' ? -cmp : cmp;
+        });
+
+        visibleRows.forEach(row => tbody.appendChild(row));
+        console.log(`🔀 Sorted ${visibleRows.length} rows by login (${direction})`);
+    }
+
+    // ===== INLINE HEADER CONTROLS =====
+
+    function createInlineFilter(id, options) {
+        const select = document.createElement('select');
+        select.id = id;
+        select.style.cssText = 'display: block; width: 100%; margin-top: 4px; padding: 2px; font-size: 10px; border: 1px solid #ccc; border-radius: 3px; background: #fff; color: #333;';
+        options.forEach(opt => {
+            const option = document.createElement('option');
+            option.value = opt.value;
+            option.textContent = opt.label;
+            select.appendChild(option);
+        });
+        // Prevent click events on the dropdown from triggering row interactions
+        select.addEventListener('click', (e) => e.stopPropagation());
+        select.addEventListener('mousedown', (e) => e.stopPropagation());
+        return select;
+    }
+
+    function injectHeaderControls() {
+        if (headersInjected) return;
+        const mainTable = document.querySelector('table:not([data-da-status-history-table="true"])');
+        if (!mainTable) return;
+
+        const headers = mainTable.querySelectorAll('th');
+        let injectedCount = 0;
+
+        headers.forEach((th, index) => {
+            const text = (th.textContent || '').trim().toLowerCase();
+
+            if (text.includes('delegated employee')) {
+                const select = createInlineFilter('da-delegated-inline', [
+                    { value: 'all', label: 'All' },
+                    { value: 'true', label: 'True' },
+                    { value: 'false', label: 'False' }
+                ]);
+                select.onchange = () => {
+                    currentFilters.delegatedEmployee = select.value;
+                    applyAll();
+                };
+                th.appendChild(select);
+                injectedCount++;
+            }
+
+            if (text.includes('current user status')) {
+                const select = createInlineFilter('da-status-inline', [
+                    { value: 'all', label: 'All' },
+                    { value: 'production', label: 'Production' },
+                    { value: 'offline', label: 'Offline' },
+                    { value: 'training', label: 'Training' },
+                    { value: 'idle', label: 'Idle' }
+                ]);
+                select.onchange = () => {
+                    currentFilters.status = select.value;
+                    applyAll();
+                };
+                th.appendChild(select);
+                injectedCount++;
+            }
+
+            if (text.includes('user login')) {
+                const select = createInlineFilter('da-sort-inline', [
+                    { value: 'none', label: 'No Sort' },
+                    { value: 'asc', label: 'A \u2192 Z' },
+                    { value: 'desc', label: 'Z \u2192 A' }
+                ]);
+                select.onchange = () => {
+                    sortDirection = select.value;
+                    applyAll();
+                };
+                th.appendChild(select);
+                // Also identify this as the login column for sorting
+                loginColumnIndex = index;
+                injectedCount++;
+            }
+        });
+
+        if (injectedCount > 0) {
+            headersInjected = true;
+            console.log(`✅ Injected ${injectedCount} inline filter/sort controls into table headers`);
+        }
+    }
+
+    function applyAll() {
+        const result = highlightRows();
+        // Stamp and sort
+        const mainTable = document.querySelector('table:not([data-da-status-history-table="true"])');
+        if (mainTable) {
+            const tbody = mainTable.querySelector('tbody') || mainTable;
+            // Stamp any unstamped rows
+            const unstampedRows = Array.from(tbody.querySelectorAll('tr:not([data-original-index])'));
+            if (unstampedRows.length > 0) {
+                const existing = Array.from(tbody.querySelectorAll('tr[data-original-index]'));
+                const maxIndex = existing.length === 0 ? -1 : Math.max(...existing.map(r => parseInt(r.getAttribute('data-original-index'), 10)));
+                stampOriginalOrder(unstampedRows, maxIndex + 1);
+            }
+            sortRows(tbody, loginColumnIndex, sortDirection);
+        }
+        console.log(`🎯 Applied - Total: ${result.total}, Visible: ${result.visible}, Hidden: ${result.hidden}`);
+    }
+
+    // ===== RUN ALL (Central Processing Pipeline) =====
+
+    function runAll() {
+        // 1. Refresh Status History tables
+        hideStatusHistoryColumns();
+        highlightStatusHistoryRows();
+
+        // 2. Check Click Guard — if active and sorting needed, set pendingReSort
+        if (Date.now() < suppressUntil) {
+            if (sortDirection !== 'none') {
+                pendingReSort = true;
+            }
+            return;
+        }
+
+        // 3. Run highlightRows (existing filtering/highlighting)
+        highlightRows();
+
+        // 4. Stamp original order on any new rows that don't have data-original-index yet
+        const mainTable = document.querySelector('table:not([data-da-status-history-table="true"])');
+        if (mainTable) {
+            const tbody = mainTable.querySelector('tbody') || mainTable;
+            const unstampedRows = Array.from(tbody.querySelectorAll('tr:not([data-original-index])'));
+            if (unstampedRows.length > 0) {
+                const maxIndex = Math.max(
+                    0,
+                    ...Array.from(tbody.querySelectorAll('tr[data-original-index]'))
+                        .map(r => parseInt(r.getAttribute('data-original-index'), 10))
+                );
+                const startIndex = tbody.querySelectorAll('tr[data-original-index]').length === 0 ? 0 : maxIndex + 1;
+                stampOriginalOrder(unstampedRows, startIndex);
+            }
+        }
+
+        // 5. Re-identify login column if needed
+        if (loginColumnIndex === null) {
+            const table = document.querySelector('table:not([data-da-status-history-table="true"])');
+            identifyLoginColumn(table);
+        }
+
+        // 6. Apply sort if sortDirection != 'none' or pendingReSort
+        if (pendingReSort || sortDirection !== 'none') {
+            const table = document.querySelector('table:not([data-da-status-history-table="true"])');
+            if (table) {
+                const tbody = table.querySelector('tbody') || table;
+                sortRows(tbody, loginColumnIndex, sortDirection);
+            }
+            pendingReSort = false;
+        }
+    }
+
+    // ===== INITIALIZATION =====
+    function init() {
+        console.log('🔧 Initializing DA Status Highlighter...');
+
+        // Initial processing after page settles
+        setTimeout(() => {
+            runAll();
+            injectHeaderControls();
+            console.log('✅ Initial processing complete');
+        }, 2000);
+
+        // MutationObserver for dynamic content
+        const observer = new MutationObserver((mutations) => {
+            let hasRelevantChanges = false;
+            for (const mutation of mutations) {
+                if (mutation.type === 'childList' && mutation.addedNodes.length > 0) {
+                    for (const node of mutation.addedNodes) {
+                        if (node.nodeType === 1) {
+                            hasRelevantChanges = true;
+                            break;
+                        }
+                    }
+                }
+                if (hasRelevantChanges) break;
+            }
+            if (hasRelevantChanges && !isProcessing) {
+                setTimeout(() => {
+                    injectHeaderControls();
+                    runAll();
+                }, 500);
+            }
+        });
+
+        observer.observe(document.body, {
+            childList: true,
+            subtree: true
+        });
+
+        // Click Guard - pause processing when user interacts with DA rows
+        document.addEventListener('click', (e) => {
+            // Don't trigger guard for inline filter interactions
+            if (e.target.closest('#da-delegated-inline') ||
+                e.target.closest('#da-status-inline') ||
+                e.target.closest('#da-sort-inline')) return;
+            suppressUntil = Date.now() + 1500;
+            isProcessing = true;
+            setTimeout(() => {
+                isProcessing = false;
+                runAll();
+            }, 1600);
+        }, true);
+
+        // Retry logic for slow-loading pages
+        let retryCount = 0;
+        const maxRetries = 5;
+        const retryInterval = setInterval(() => {
+            retryCount++;
+            const rows = document.querySelectorAll('tr, [role="row"]');
+            if (rows.length > 5 || retryCount >= maxRetries) {
+                clearInterval(retryInterval);
+                if (rows.length > 5) {
+                    console.log(`🔄 Retry ${retryCount}: Found ${rows.length} rows, reprocessing...`);
+                    injectHeaderControls();
+                    runAll();
+                }
+            }
+        }, 3000);
+    }
+
+    // Start when DOM is ready
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init);
+    } else {
+        init();
+    }
+
+})();
