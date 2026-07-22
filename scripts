@@ -7,8 +7,8 @@
 // @match        https://checkin.products.annotation.amazon.dev/*
 // @match        https://*.products.annotation.amazon.dev/*
 // @grant        none
-// @updateURL    https://githubusercontent.com
-// @downloadURL  https://githubusercontent.com
+// @updateURL    https://raw.githubusercontent.com/TEGEX/Amazon-AGI-OPs-Checkin-Enhance/refs/heads/main/scripts
+// @downloadURL  https://raw.githubusercontent.com/TEGEX/Amazon-AGI-OPs-Checkin-Enhance/refs/heads/main/scripts
 // ==/UserScript==
 
 (function() {
