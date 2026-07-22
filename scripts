@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         ADS Ops Portal DA Status Highlighter + Status History v4.6.0
+// @name         ADS Ops Portal DA Status Highlighter + Status History v4.6.1
 // @namespace    http://tampermonkey.net/
-// @version      4.6.0
+// @version      4.6.1
 // @description  Inline header filter/sort dropdowns with status highlighting and login-based sorting
 // @author       gexu
 // @match        https://checkin.products.annotation.amazon.dev/*
@@ -14,7 +14,7 @@
 (function() {
     'use strict';
 
-    console.log('🚀 DA Status Highlighter v4.6.0 Starting...');
+    console.log('🚀 DA Status Highlighter v4.7.0 Starting...');
 
     let isProcessing = false;
     let headersInjected = false;
@@ -27,6 +27,8 @@
     let sortDirection = 'none';
     let loginColumnIndex = null;
     let pendingReSort = false;
+    let startTimeSortDirection = 'none';
+    let startTimeColumnIndfex = null;
 
     // Click Guard state
     let suppressUntil = 0;
@@ -418,12 +420,39 @@
         console.log(`🔀 Sorted ${visibleRows.length} rows by login (${direction})`);
     }
 
+    function sortRowsByStartTime(tbody, colIndex, direction) {
+        if (!tbody) return;
+        if (direction === 'none') {
+            restoreOriginalOrder(tbody);
+            return;
+        }
+
+        const allRows = Array.from(tbody.querySelectorAll('tr'));
+        const visibleRows = allRows.filter(row => {
+            if (row.style.display === 'none') return false;
+            if (isInsideStatusHistoryContext(row)) return false;
+            return true;
+        });
+
+        if (visibleRows.length === 0) return;
+
+        visibleRows.sort((a, b) => {
+            const valA = getLoginValue(a, colIndex);
+            const valB = getLoginValue(b, colIndex);
+            const cmp = valA.localeCompare(valB);
+            return direction === 'desc' ? -cmp : cmp;
+        });
+
+        visibleRows.forEach(row => tbody.appendChild(row));
+        console.log(`🔀 Sorted ${visibleRows.length} rows by start time (${direction})`);
+    }
+
     // ===== INLINE HEADER CONTROLS =====
 
     function createInlineFilter(id, options) {
         const select = document.createElement('select');
         select.id = id;
-        select.style.cssText = 'display: block; width: 100%; margin-top: 4px; padding: 2px; font-size: 10px; border: 1px solid #ccc; border-radius: 3px; background: #fff; color: #333;';
+        select.style.cssText = 'display: inline-block; margin-left: 4px; padding: 2px; font-size: 10px; border: 1px solid #ccc; border-radius: 3px; background: #fff; color: #333; vertical-align: middle;';
         options.forEach(opt => {
             const option = document.createElement('option');
             option.value = opt.value;
@@ -448,6 +477,7 @@
             const text = (th.textContent || '').trim().toLowerCase();
 
             if (text.includes('delegated employee')) {
+                th.style.whiteSpace = 'nowrap';
                 const select = createInlineFilter('da-delegated-inline', [
                     { value: 'all', label: 'All' },
                     { value: 'true', label: 'True' },
@@ -462,6 +492,7 @@
             }
 
             if (text.includes('current user status')) {
+                th.style.whiteSpace = 'nowrap';
                 const select = createInlineFilter('da-status-inline', [
                     { value: 'all', label: 'All' },
                     { value: 'production', label: 'Production' },
@@ -478,6 +509,7 @@
             }
 
             if (text.includes('user login')) {
+                th.style.whiteSpace = 'nowrap';
                 const select = createInlineFilter('da-sort-inline', [
                     { value: 'none', label: 'No Sort' },
                     { value: 'asc', label: 'A \u2192 Z' },
@@ -485,11 +517,35 @@
                 ]);
                 select.onchange = () => {
                     sortDirection = select.value;
+                    // Reset other sort
+                    startTimeSortDirection = 'none';
+                    const otherSelect = document.getElementById('da-starttime-sort-inline');
+                    if (otherSelect) otherSelect.value = 'none';
                     applyAll();
                 };
                 th.appendChild(select);
                 // Also identify this as the login column for sorting
                 loginColumnIndex = index;
+                injectedCount++;
+            }
+
+            if (text.includes('start time')) {
+                th.style.whiteSpace = 'nowrap';
+                const select = createInlineFilter('da-starttime-sort-inline', [
+                    { value: 'none', label: 'No Sort' },
+                    { value: 'asc', label: 'Old \u2192 New' },
+                    { value: 'desc', label: 'New \u2192 Old' }
+                ]);
+                select.onchange = () => {
+                    startTimeSortDirection = select.value;
+                    // Reset other sort
+                    sortDirection = 'none';
+                    const otherSelect = document.getElementById('da-sort-inline');
+                    if (otherSelect) otherSelect.value = 'none';
+                    applyAll();
+                };
+                th.appendChild(select);
+                startTimeColumnIndex = index;
                 injectedCount++;
             }
         });
@@ -513,7 +569,14 @@
                 const maxIndex = existing.length === 0 ? -1 : Math.max(...existing.map(r => parseInt(r.getAttribute('data-original-index'), 10)));
                 stampOriginalOrder(unstampedRows, maxIndex + 1);
             }
-            sortRows(tbody, loginColumnIndex, sortDirection);
+            // Apply sort - login sort takes priority over start time sort
+            if (sortDirection !== 'none') {
+                sortRows(tbody, loginColumnIndex, sortDirection);
+            } else if (startTimeSortDirection !== 'none') {
+                sortRowsByStartTime(tbody, startTimeColumnIndex, startTimeSortDirection);
+            } else {
+                restoreOriginalOrder(tbody);
+            }
         }
         console.log(`🎯 Applied - Total: ${result.total}, Visible: ${result.visible}, Hidden: ${result.hidden}`);
     }
@@ -527,7 +590,7 @@
 
         // 2. Check Click Guard — if active and sorting needed, set pendingReSort
         if (Date.now() < suppressUntil) {
-            if (sortDirection !== 'none') {
+            if (sortDirection !== 'none' || startTimeSortDirection !== 'none') {
                 pendingReSort = true;
             }
             return;
@@ -558,12 +621,16 @@
             identifyLoginColumn(table);
         }
 
-        // 6. Apply sort if sortDirection != 'none' or pendingReSort
-        if (pendingReSort || sortDirection !== 'none') {
+        // 6. Apply sort if any sort is active
+        if (pendingReSort || sortDirection !== 'none' || startTimeSortDirection !== 'none') {
             const table = document.querySelector('table:not([data-da-status-history-table="true"])');
             if (table) {
                 const tbody = table.querySelector('tbody') || table;
-                sortRows(tbody, loginColumnIndex, sortDirection);
+                if (sortDirection !== 'none') {
+                    sortRows(tbody, loginColumnIndex, sortDirection);
+                } else if (startTimeSortDirection !== 'none') {
+                    sortRowsByStartTime(tbody, startTimeColumnIndex, startTimeSortDirection);
+                }
             }
             pendingReSort = false;
         }
@@ -612,7 +679,8 @@
             // Don't trigger guard for inline filter interactions
             if (e.target.closest('#da-delegated-inline') ||
                 e.target.closest('#da-status-inline') ||
-                e.target.closest('#da-sort-inline')) return;
+                e.target.closest('#da-sort-inline') ||
+                e.target.closest('#da-starttime-sort-inline')) return;
             suppressUntil = Date.now() + 1500;
             isProcessing = true;
             setTimeout(() => {
@@ -646,3 +714,4 @@
     }
 
 })();
+
