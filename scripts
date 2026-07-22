@@ -3,10 +3,12 @@
 // @namespace    http://tampermonkey.net/
 // @version      4.6.0
 // @description  Inline header filter/sort dropdowns with status highlighting and login-based sorting
-// @author       You
+// @author       gexu
 // @match        https://checkin.products.annotation.amazon.dev/*
 // @match        https://*.products.annotation.amazon.dev/*
 // @grant        none
+// @updateURL    https://githubusercontent.com
+// @downloadURL  https://githubusercontent.com
 // ==/UserScript==
 
 (function() {
