@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         ADS Ops Portal DA Status Highlighter + Status History v4.6.1
+// @name         ADS Ops Portal DA Status Highlighter + Status History v4.6.2
 // @namespace    http://tampermonkey.net/
-// @version      4.6.1
+// @version      4.6.2
 // @description  Inline header filter/sort dropdowns with status highlighting and login-based sorting
 // @author       gexu
 // @match        https://checkin.products.annotation.amazon.dev/*
@@ -10,14 +10,15 @@
 // @updateURL    https://raw.githubusercontent.com/TEGEX/Amazon-AGI-OPs-Checkin-Enhance/refs/heads/main/scripts
 // @downloadURL  https://raw.githubusercontent.com/TEGEX/Amazon-AGI-OPs-Checkin-Enhance/refs/heads/main/scripts
 // ==/UserScript==
-
 (function() {
     'use strict';
 
-    console.log('🚀 DA Status Highlighter v4.7.0 Starting...');
+    console.log('🚀 DA Status Highlighter v4.7.2 Starting...');
 
     let isProcessing = false;
     let headersInjected = false;
+    let suppressMutations = false;
+    let mutationDebounce = null;
     let currentFilters = {
         delegatedEmployee: 'all',
         status: 'all'
@@ -28,7 +29,7 @@
     let loginColumnIndex = null;
     let pendingReSort = false;
     let startTimeSortDirection = 'none';
-    let startTimeColumnIndfex = null;
+    let startTimeColumnIndex = null;
 
     // Click Guard state
     let suppressUntil = 0;
@@ -51,6 +52,17 @@
             '[data-testid*="row"]'
         ]
     };
+
+    // ===== MUTATION SUPPRESSION HELPER =====
+    function withSuppression(fn) {
+        suppressMutations = true;
+        try {
+            return fn();
+        } finally {
+            // Use setTimeout to release AFTER the mutation events have fired
+            setTimeout(() => { suppressMutations = false; }, 0);
+        }
+    }
 
     // ===== SCOPE HELPERS =====
     function isInsideStatusHistoryContext(el) {
@@ -116,6 +128,13 @@
         const text = row.textContent || '';
         if (text.trim().length < 10) return false;
         if (isInsideStatusHistoryContext(row)) return false;
+
+        // Skip header rows (contain <th> cells) - they have our injected dropdowns
+        if (row.querySelector('th')) return false;
+
+        // Skip rows containing our injected filter controls
+        if (row.querySelector('#da-delegated-inline, #da-status-inline, #da-sort-inline, #da-starttime-sort-inline')) return false;
+
         const hasDelegatedStatus = getDelegatedEmployeeStatus(text) !== null;
         const hasDatePattern = /\d{4}-\d{2}-\d{2}/.test(text);
         const hasTimePattern = /\d{2}:\d{2}/.test(text);
@@ -467,6 +486,14 @@
 
     function injectHeaderControls() {
         if (headersInjected) return;
+        // Double-check: if controls already exist in DOM, mark as injected and return
+        if (document.getElementById('da-delegated-inline') ||
+            document.getElementById('da-sort-inline') ||
+            document.getElementById('da-starttime-sort-inline')) {
+            headersInjected = true;
+            return;
+        }
+        withSuppression(() => {
         const mainTable = document.querySelector('table:not([data-da-status-history-table="true"])');
         if (!mainTable) return;
 
@@ -554,9 +581,11 @@
             headersInjected = true;
             console.log(`✅ Injected ${injectedCount} inline filter/sort controls into table headers`);
         }
+        });
     }
 
     function applyAll() {
+        withSuppression(() => {
         const result = highlightRows();
         // Stamp and sort
         const mainTable = document.querySelector('table:not([data-da-status-history-table="true"])');
@@ -579,11 +608,13 @@
             }
         }
         console.log(`🎯 Applied - Total: ${result.total}, Visible: ${result.visible}, Hidden: ${result.hidden}`);
+        });
     }
 
     // ===== RUN ALL (Central Processing Pipeline) =====
 
     function runAll() {
+        withSuppression(() => {
         // 1. Refresh Status History tables
         hideStatusHistoryColumns();
         highlightStatusHistoryRows();
@@ -634,6 +665,7 @@
             }
             pendingReSort = false;
         }
+        });
     }
 
     // ===== INITIALIZATION =====
@@ -649,6 +681,7 @@
 
         // MutationObserver for dynamic content
         const observer = new MutationObserver((mutations) => {
+            if (suppressMutations || isProcessing) return;
             let hasRelevantChanges = false;
             for (const mutation of mutations) {
                 if (mutation.type === 'childList' && mutation.addedNodes.length > 0) {
@@ -661,11 +694,12 @@
                 }
                 if (hasRelevantChanges) break;
             }
-            if (hasRelevantChanges && !isProcessing) {
-                setTimeout(() => {
+            if (hasRelevantChanges) {
+                clearTimeout(mutationDebounce);
+                mutationDebounce = setTimeout(() => {
                     injectHeaderControls();
                     runAll();
-                }, 500);
+                }, 800);
             }
         });
 
@@ -713,5 +747,6 @@
         init();
     }
 
+})();
 })();
 
