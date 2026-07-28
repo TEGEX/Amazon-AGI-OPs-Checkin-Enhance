@@ -1,16 +1,13 @@
 // ==UserScript==
-// @name         ADS Ops Portal DA Status Highlighter + Status History v4.7.1
+// @name         ADS Ops Portal DA Status Highlighter + Status History v4.7.2
 // @namespace    http://tampermonkey.net/
-// @version      4.7.1
+// @version      4.7.2
 // @description  Inline header filter/sort dropdowns with status highlighting and login-based sorting
 // @author       gexu
 // @match        https://checkin.products.annotation.amazon.dev/*
 // @grant        none
 // @updateURL    https://raw.githubusercontent.com/TEGEX/Amazon-AGI-OPs-Checkin-Enhance/refs/heads/main/scripts
 // @downloadURL  https://raw.githubusercontent.com/TEGEX/Amazon-AGI-OPs-Checkin-Enhance/refs/heads/main/scripts
-
-
-
 // ==/UserScript==
 
 (function() {
@@ -20,7 +17,7 @@
     if (window.__daHighlighterRunning) return;
     window.__daHighlighterRunning = true;
 
-    console.log('🚀 DA Status Highlighter v4.8.7 Starting...');
+    console.log('🚀 DA Status Highlighter v4.7.1 Starting...');
 
     let isProcessing = false;
     let headersInjected = false;
@@ -157,6 +154,36 @@
         if (hmMatch) {
             totalMinutes = parseInt(hmMatch[1]) * 60 + parseInt(hmMatch[2]);
             return totalMinutes;
+        }
+
+        // Try "Xh Ym" format
+        const hourMatch = timeText.match(/(\d+)\s*h/i);
+        const minMatch = timeText.match(/(\d+)\s*m/i);
+        if (hourMatch) totalMinutes += parseInt(hourMatch[1]) * 60;
+        if (minMatch) totalMinutes += parseInt(minMatch[1]);
+        if (hourMatch || minMatch) return totalMinutes;
+
+        // Try plain number (assume minutes)
+        const plainNum = timeText.match(/^(\d+)$/);
+        if (plainNum) return parseInt(plainNum[1]);
+
+        return 0;
+    }
+
+    function parseTimeToMinutes(timeText) {
+        if (!timeText) return 0;
+        let totalMinutes = 0;
+
+        // Try H:MM:SS or HH:MM:SS format
+        const hmsMatch = timeText.match(/(\d+):(\d{2}):(\d{2})/);
+        if (hmsMatch) {
+            return parseInt(hmsMatch[1]) * 60 + parseInt(hmsMatch[2]);
+        }
+
+        // Try H:MM format
+        const hmMatch = timeText.match(/(\d+):(\d{2})(?!:)/);
+        if (hmMatch) {
+            return parseInt(hmMatch[1]) * 60 + parseInt(hmMatch[2]);
         }
 
         // Try "Xh Ym" format
@@ -325,18 +352,64 @@
     function highlightStatusHistoryRows() {
         const historyTables = document.querySelectorAll('[data-da-status-history-table="true"]');
         historyTables.forEach(table => {
+            // Find the "Time Spent" and "Status" column indices in this table
+            let historyTimeSpentIndex = -1;
+            let historyStatusIndex = -1;
+            const headerRow = table.querySelector('thead tr, tr:first-child, [role="row"]:first-child');
+            if (headerRow) {
+                const headers = headerRow.querySelectorAll('th, td, [role="columnheader"]');
+                headers.forEach((header, index) => {
+                    const text = (header.textContent || '').trim().toLowerCase();
+                    if (text.includes('time spent')) historyTimeSpentIndex = index;
+                    if (text === 'status' || text === 'status') historyStatusIndex = index;
+                });
+            }
+
             const historyRows = table.querySelectorAll('tbody tr, [role="row"]');
             historyRows.forEach(row => {
+                // Skip header rows
+                if (row.querySelector('th')) return;
+
                 const text = row.textContent || '';
-                const status = getStatusFromText(text);
-                if (status === 'none' || !CONFIG.colors[status]) return;
-                const config = CONFIG.colors[status];
-                row.style.backgroundColor = config.background;
-                row.style.borderLeft = `4px solid ${config.border}`;
-                row.style.transition = 'all 0.3s ease';
-                row.style.boxShadow = '0 2px 4px rgba(0,0,0,0.1)';
-                row.setAttribute('data-da-history-highlighted', status);
-                row.setAttribute('title', `DA Status: ${status.charAt(0).toUpperCase() + status.slice(1)}`);
+                const cells = row.querySelectorAll('td, [role="cell"], [role="gridcell"]');
+
+                // Get status from the Status column specifically (more accurate than full row text)
+                let status = 'none';
+                let statusText = text; // fallback to full row text
+                if (historyStatusIndex >= 0 && cells[historyStatusIndex]) {
+                    statusText = (cells[historyStatusIndex].textContent || '').trim();
+                }
+                status = getStatusFromText(statusText);
+
+                // Check for break/system issue overtime
+                let isOvertimeBreak = false;
+                if (historyTimeSpentIndex >= 0 && cells[historyTimeSpentIndex]) {
+                    const timeText = (cells[historyTimeSpentIndex].textContent || '').trim();
+                    const minutes = parseTimeToMinutes(timeText);
+                    if (isBreakOrSystemIssue(statusText) && minutes > 60) {
+                        isOvertimeBreak = true;
+                    }
+                }
+
+                // Apply highlighting
+                if (isOvertimeBreak) {
+                    const config = CONFIG.colors.idle; // Red for overtime
+                    row.style.backgroundColor = config.background;
+                    row.style.borderLeft = `4px solid ${config.border}`;
+                    row.style.transition = 'all 0.3s ease';
+                    row.style.boxShadow = '0 2px 4px rgba(0,0,0,0.1)';
+                    row.setAttribute('data-da-history-highlighted', 'overtime-break');
+                    const timeText = (cells[historyTimeSpentIndex].textContent || '').trim();
+                    row.setAttribute('title', `⚠️ ${timeText} in Break/System Issue (over 1hr)`);
+                } else if (status !== 'none' && CONFIG.colors[status]) {
+                    const config = CONFIG.colors[status];
+                    row.style.backgroundColor = config.background;
+                    row.style.borderLeft = `4px solid ${config.border}`;
+                    row.style.transition = 'all 0.3s ease';
+                    row.style.boxShadow = '0 2px 4px rgba(0,0,0,0.1)';
+                    row.setAttribute('data-da-history-highlighted', status);
+                    row.setAttribute('title', `DA Status: ${status.charAt(0).toUpperCase() + status.slice(1)}`);
+                }
             });
         });
     }
