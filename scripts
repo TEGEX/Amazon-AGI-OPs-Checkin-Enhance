@@ -1,22 +1,26 @@
 // ==UserScript==
-// @name         ADS Ops Portal DA Status Highlighter + Status History v4.6.3
+// @name         ADS Ops Portal DA Status Highlighter + Status History v4.7.0
 // @namespace    http://tampermonkey.net/
-// @version      4.6.3
+// @version      4.7.0
 // @description  Inline header filter/sort dropdowns with status highlighting and login-based sorting
 // @author       gexu
 // @match        https://checkin.products.annotation.amazon.dev/*
-// @match        https://*.products.annotation.amazon.dev/*
 // @grant        none
 // @updateURL    https://raw.githubusercontent.com/TEGEX/Amazon-AGI-OPs-Checkin-Enhance/refs/heads/main/scripts
 // @downloadURL  https://raw.githubusercontent.com/TEGEX/Amazon-AGI-OPs-Checkin-Enhance/refs/heads/main/scripts
+
+
+
 // ==/UserScript==
-
-
 
 (function() {
     'use strict';
 
-    console.log('🚀 DA Status Highlighter v4.7.2 Starting...');
+    // Prevent duplicate execution
+    if (window.__daHighlighterRunning) return;
+    window.__daHighlighterRunning = true;
+
+    console.log('🚀 DA Status Highlighter v4.8.7 Starting...');
 
     let isProcessing = false;
     let headersInjected = false;
@@ -33,6 +37,7 @@
     let pendingReSort = false;
     let startTimeSortDirection = 'none';
     let startTimeColumnIndex = null;
+    let timeSpentColumnIndex = null;
 
     // Click Guard state
     let suppressUntil = 0;
@@ -42,6 +47,7 @@
             production: { background: 'rgba(144, 238, 144, 0.5)', border: '#32CD32' },
             offline:    { background: 'rgba(169, 169, 169, 0.5)', border: '#808080' },
             training:   { background: 'rgba(255, 255, 0, 0.5)',   border: '#FFD700' },
+            meeting:    { background: 'rgba(255, 255, 0, 0.5)',   border: '#FFD700' },
             idle:       { background: 'rgba(255, 99, 71, 0.55)', border: '#FF0000' }
         },
         rowSelectors: [
@@ -96,18 +102,16 @@
     function isRedIdleStatus(text) {
         const raw = String(text || '').toLowerCase();
         const normalized = normalizeText(raw);
-        const compact = normalized.replace(/\s+/g, '');
-        if (
-            /(^|[^a-z])ind(?:\s|[_-])*idle(?:$|[^a-z])/.test(raw) ||
-            /\bind\s+idle\b/.test(normalized) ||
-            compact.includes('indidle')
-        ) {
+
+        // Only exclude the specific "IND Idle" / "IND_IDLE" / "IND-IDLE" enum values
+        // Requires word boundary before "ind" to avoid matching "behind", "find", etc.
+        if (/\bind[\s_-]idle\b/.test(normalized)) {
             return false;
         }
+
+        // Match: "Idle", "Idle No Data", "IDLE_NO_DATA"
         return (
-            /(^|[^a-z])idle(?:\s|[_-])+no(?:\s|[_-])+data(?:$|[^a-z])/.test(raw) ||
-            /(^|[^a-z])idle(?:$|[^a-z])/.test(raw) ||
-            compact.includes('idlenodata')
+            /\bidle\b/.test(normalized)
         );
     }
 
@@ -117,6 +121,7 @@
         if (normalizedText.includes('production')) return 'production';
         if (normalizedText.includes('offline')) return 'offline';
         if (normalizedText.includes('training')) return 'training';
+        if (normalizedText.includes('meeting')) return 'meeting';
         return 'none';
     }
 
@@ -125,6 +130,47 @@
         if (lowerText.includes('true')) return true;
         if (lowerText.includes('false')) return false;
         return null;
+    }
+
+    function isBreakOrSystemIssue(text) {
+        const lower = text.toLowerCase();
+        return lower.includes('break') || lower.includes('system issue');
+    }
+
+    function getTimeSpentMinutes(row) {
+        if (timeSpentColumnIndex === null) return 0;
+        const cells = row.querySelectorAll('td, th');
+        if (timeSpentColumnIndex >= cells.length) return 0;
+        const timeText = (cells[timeSpentColumnIndex].textContent || '').trim();
+
+        let totalMinutes = 0;
+
+        // Try H:MM:SS or HH:MM:SS format
+        const hmsMatch = timeText.match(/(\d+):(\d{2}):(\d{2})/);
+        if (hmsMatch) {
+            totalMinutes = parseInt(hmsMatch[1]) * 60 + parseInt(hmsMatch[2]);
+            return totalMinutes;
+        }
+
+        // Try H:MM format (no seconds)
+        const hmMatch = timeText.match(/(\d+):(\d{2})(?!:)/);
+        if (hmMatch) {
+            totalMinutes = parseInt(hmMatch[1]) * 60 + parseInt(hmMatch[2]);
+            return totalMinutes;
+        }
+
+        // Try "Xh Ym" format
+        const hourMatch = timeText.match(/(\d+)\s*h/i);
+        const minMatch = timeText.match(/(\d+)\s*m/i);
+        if (hourMatch) totalMinutes += parseInt(hourMatch[1]) * 60;
+        if (minMatch) totalMinutes += parseInt(minMatch[1]);
+        if (hourMatch || minMatch) return totalMinutes;
+
+        // Try plain number (assume minutes)
+        const plainNum = timeText.match(/^(\d+)$/);
+        if (plainNum) return parseInt(plainNum[1]);
+
+        return 0;
     }
 
     function isDataRow(row) {
@@ -143,7 +189,11 @@
         const hasTimePattern = /\d{2}:\d{2}/.test(text);
         const hasStatusKeywords = text.toLowerCase().includes('production') ||
                                  text.toLowerCase().includes('offline') ||
-                                 text.toLowerCase().includes('training');
+                                 text.toLowerCase().includes('training') ||
+                                 text.toLowerCase().includes('meeting') ||
+                                 text.toLowerCase().includes('idle') ||
+                                 text.toLowerCase().includes('break') ||
+                                 text.toLowerCase().includes('system issue');
         const hasRedStatus = isRedIdleStatus(text);
         return hasDelegatedStatus || hasDatePattern || hasTimePattern || hasStatusKeywords || hasRedStatus;
     }
@@ -221,7 +271,21 @@
             if (matchesFilters(row)) {
                 row.style.display = '';
                 visibleRows++;
-                if (status !== 'none' && CONFIG.colors[status]) {
+
+                // Check for overtime break/system issue first (takes priority)
+                const isOvertimeBreak = isBreakOrSystemIssue(text) && getTimeSpentMinutes(row) > 60;
+
+                if (isOvertimeBreak) {
+                    const config = CONFIG.colors.idle; // Red
+                    row.style.backgroundColor = config.background;
+                    row.style.borderLeft = `4px solid ${config.border}`;
+                    row.style.transition = 'all 0.3s ease';
+                    row.style.boxShadow = '0 2px 4px rgba(0,0,0,0.1)';
+                    row.setAttribute('data-da-highlighted', 'overtime-break');
+                    const mins = getTimeSpentMinutes(row);
+                    row.setAttribute('title', `⚠️ ${mins >= 60 ? Math.floor(mins/60) + 'h ' + (mins%60) + 'm' : mins + 'm'} in Break/System Issue (over 1hr)`);
+                    highlightedRows++;
+                } else if (status !== 'none' && CONFIG.colors[status]) {
                     const config = CONFIG.colors[status];
                     row.style.backgroundColor = config.background;
                     row.style.borderLeft = `4px solid ${config.border}`;
@@ -230,16 +294,20 @@
                     row.setAttribute('data-da-highlighted', status);
                     highlightedRows++;
                 }
-                const tooltipText = [];
-                if (status !== 'none') {
-                    tooltipText.push(`DA Status: ${status.charAt(0).toUpperCase() + status.slice(1)}`);
-                }
-                const delegatedStatus = getDelegatedEmployeeStatus(text);
-                if (delegatedStatus !== null) {
-                    tooltipText.push(delegatedStatus ? 'Delegated' : 'Not Delegated');
-                }
-                if (tooltipText.length > 0) {
-                    row.setAttribute('title', tooltipText.join(' | '));
+
+                // Tooltip (only if not already set by overtime check)
+                if (!isOvertimeBreak) {
+                    const tooltipText = [];
+                    if (status !== 'none') {
+                        tooltipText.push(`DA Status: ${status.charAt(0).toUpperCase() + status.slice(1)}`);
+                    }
+                    const delegatedStatus = getDelegatedEmployeeStatus(text);
+                    if (delegatedStatus !== null) {
+                        tooltipText.push(delegatedStatus ? 'Delegated' : 'Not Delegated');
+                    }
+                    if (tooltipText.length > 0) {
+                        row.setAttribute('title', tooltipText.join(' | '));
+                    }
                 }
             } else {
                 row.style.display = 'none';
@@ -498,7 +566,10 @@
         }
         withSuppression(() => {
         const mainTable = document.querySelector('table:not([data-da-status-history-table="true"])');
-        if (!mainTable) return;
+        if (!mainTable) {
+            console.log('⏳ No main table found yet, will retry...');
+            return;
+        }
 
         const headers = mainTable.querySelectorAll('th');
         let injectedCount = 0;
@@ -528,6 +599,7 @@
                     { value: 'production', label: 'Production' },
                     { value: 'offline', label: 'Offline' },
                     { value: 'training', label: 'Training' },
+                    { value: 'meeting', label: 'Meeting' },
                     { value: 'idle', label: 'Idle' }
                 ]);
                 select.onchange = () => {
@@ -577,6 +649,11 @@
                 th.appendChild(select);
                 startTimeColumnIndex = index;
                 injectedCount++;
+            }
+
+            if (text.includes('time spent') || text.includes('time in current')) {
+                timeSpentColumnIndex = index;
+                console.log(`⏱️ Time Spent column identified at index ${index}`);
             }
         });
 
@@ -655,6 +732,22 @@
             identifyLoginColumn(table);
         }
 
+        // 5b. Re-identify time spent column if needed
+        if (timeSpentColumnIndex === null) {
+            const table = document.querySelector('table:not([data-da-status-history-table="true"])');
+            if (table) {
+                const headerCells = table.querySelectorAll('th');
+                for (let i = 0; i < headerCells.length; i++) {
+                    const text = (headerCells[i].textContent || '').trim().toLowerCase();
+                    if (text.includes('time spent') || text.includes('time in current')) {
+                        timeSpentColumnIndex = i;
+                        console.log(`⏱️ Time Spent column identified at index ${i}`);
+                        break;
+                    }
+                }
+            }
+        }
+
         // 6. Apply sort if any sort is active
         if (pendingReSort || sortDirection !== 'none' || startTimeSortDirection !== 'none') {
             const table = document.querySelector('table:not([data-da-status-history-table="true"])');
@@ -669,18 +762,69 @@
             pendingReSort = false;
         }
         });
+        // Safety: ensure isProcessing is reset even if withSuppression errors
+        isProcessing = false;
+    }
+
+    // ===== AUTO-REFRESH COUNTDOWN TIMER =====
+
+    function setupAutoRefreshTimer() {
+        // Clear any previous timer interval and element
+        if (window.__daRefreshInterval) clearInterval(window.__daRefreshInterval);
+        const existingTimer = document.getElementById('da-refresh-timer');
+        if (existingTimer) existingTimer.remove();
+
+        const timerEl = document.createElement('div');
+        timerEl.id = 'da-refresh-timer';
+        timerEl.style.cssText = 'position: fixed; top: 10px; right: 10px; z-index: 999999; background: rgba(0,0,0,0.7); color: #fff; padding: 4px 8px; border-radius: 4px; font-size: 11px; font-family: monospace;';
+        document.body.appendChild(timerEl);
+
+        let secondsLeft = 5 * 60; // 5 minutes
+
+        function isOnCheckinPage() {
+            const host = window.location.hostname;
+            // The actual checkin content loads inside this iframe domain
+            if (host.includes('products.annotation')) return true;
+            return false;
+        }
+
+        function updateTimer() {
+            if (!isOnCheckinPage()) {
+                timerEl.style.display = 'none';
+                return;
+            }
+
+            timerEl.style.display = '';
+            const minutes = Math.floor(secondsLeft / 60);
+            const seconds = secondsLeft % 60;
+            timerEl.textContent = `🔄 ${minutes}:${seconds.toString().padStart(2, '0')}`;
+
+            if (secondsLeft <= 0) {
+                timerEl.textContent = '🔄 Refreshing...';
+                location.reload();
+                return;
+            }
+            secondsLeft--;
+        }
+
+        updateTimer();
+        window.__daRefreshInterval = setInterval(updateTimer, 1000);
     }
 
     // ===== INITIALIZATION =====
     function init() {
+        // Absolute guard: only one init ever
+        if (window.__daInitDone) return;
+        window.__daInitDone = true;
         console.log('🔧 Initializing DA Status Highlighter...');
 
         // Initial processing after page settles
+        isProcessing = false; // Ensure clean state
         setTimeout(() => {
             runAll();
             injectHeaderControls();
             console.log('✅ Initial processing complete');
-        }, 2000);
+        }, 3000);
 
         // MutationObserver for dynamic content
         const observer = new MutationObserver((mutations) => {
@@ -728,7 +872,7 @@
 
         // Retry logic for slow-loading pages
         let retryCount = 0;
-        const maxRetries = 5;
+        const maxRetries = 15;
         const retryInterval = setInterval(() => {
             retryCount++;
             const rows = document.querySelectorAll('tr, [role="row"]');
@@ -740,7 +884,24 @@
                     runAll();
                 }
             }
-        }, 3000);
+        }, 2000);
+
+        // Auto-refresh with visible countdown timer
+        setupAutoRefreshTimer();
+
+        // Keep trying to inject headers until successful (SPA may load table late)
+        const headerInjectionRetry = setInterval(() => {
+            if (headersInjected) {
+                clearInterval(headerInjectionRetry);
+                return;
+            }
+            injectHeaderControls();
+            if (headersInjected) {
+                runAll();
+                clearInterval(headerInjectionRetry);
+                console.log('✅ Headers injected via periodic retry');
+            }
+        }, 5000);
     }
 
     // Start when DOM is ready
@@ -751,4 +912,3 @@
     }
 
 })();
-
