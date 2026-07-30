@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         ADS Ops Portal DA Status Highlighter + Status History v4.7.2
+// @name         ADS Ops Portal DA Status Highlighter + Status History v4.7.3
 // @namespace    http://tampermonkey.net/
-// @version      4.7.2
+// @version      4.7.3
 // @description  Inline header filter/sort dropdowns with status highlighting and login-based sorting
 // @author       gexu
 // @match        https://checkin.products.annotation.amazon.dev/*
@@ -97,19 +97,18 @@
     }
 
     function isRedIdleStatus(text) {
-        const raw = String(text || '').toLowerCase();
-        const normalized = normalizeText(raw);
+        const normalized = normalizeText(text);
 
-        // Only exclude the specific "IND Idle" / "IND_IDLE" / "IND-IDLE" enum values
-        // Requires word boundary before "ind" to avoid matching "behind", "find", etc.
-        if (/\bind[\s_-]idle\b/.test(normalized)) {
+        // Exclude "IND Idle" / "IND_IDLE" / "IND-IDLE" specifically
+        // (word boundary before "ind" to avoid matching "behind", "find", etc.)
+        if (/\bind\s?idle/.test(normalized)) {
             return false;
         }
 
-        // Match: "Idle", "Idle No Data", "IDLE_NO_DATA"
-        return (
-            /\bidle\b/.test(normalized)
-        );
+        // Match any text containing "idle" (covers "Idle", "Idle No Data", etc.)
+        // Using includes() instead of /\bidle\b/ for robustness against
+        // special Unicode characters (zero-width spaces, non-breaking spaces)
+        return normalized.includes('idle');
     }
 
     function getStatusFromText(text) {
@@ -286,6 +285,15 @@
         rowsToProcess.forEach(row => {
             const text = row.textContent || '';
             const status = getStatusFromText(text);
+            // DEBUG: Log rows that contain "idle" text
+            if (text.toLowerCase().includes('idle')) {
+                console.log('🔍 DEBUG IDLE ROW:', {
+                    textSnippet: text.substring(0, 80),
+                    status: status,
+                    isRedIdle: isRedIdleStatus(text),
+                    matchesFilter: matchesFilters(row)
+                });
+            }
             totalRows++;
             row.style.backgroundColor = '';
             row.style.borderLeft = '';
