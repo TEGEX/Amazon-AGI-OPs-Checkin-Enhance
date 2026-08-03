@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         ADS Ops Portal DA Status Highlighter + Status History v4.7.3
+// @name         ADS Ops Portal DA Status Highlighter + Status History v4.7.4
 // @namespace    http://tampermonkey.net/
-// @version      4.7.3
+// @version      4.7.4
 // @description  Inline header filter/sort dropdowns with status highlighting and login-based sorting
 // @author       gexu
 // @match        https://checkin.products.annotation.amazon.dev/*
@@ -29,7 +29,7 @@
     };
 
     // Sort state
-    let sortDirection = 'none';
+    let sortDirection = 'asc';
     let loginColumnIndex = null;
     let pendingReSort = false;
     let startTimeSortDirection = 'none';
@@ -285,15 +285,6 @@
         rowsToProcess.forEach(row => {
             const text = row.textContent || '';
             const status = getStatusFromText(text);
-            // DEBUG: Log rows that contain "idle" text
-            if (text.toLowerCase().includes('idle')) {
-                console.log('🔍 DEBUG IDLE ROW:', {
-                    textSnippet: text.substring(0, 80),
-                    status: status,
-                    isRedIdle: isRedIdleStatus(text),
-                    matchesFilter: matchesFilters(row)
-                });
-            }
             totalRows++;
             row.style.backgroundColor = '';
             row.style.borderLeft = '';
@@ -706,6 +697,7 @@
                     if (otherSelect) otherSelect.value = 'none';
                     applyAll();
                 };
+                select.value = 'asc';
                 th.appendChild(select);
                 // Also identify this as the login column for sorting
                 loginColumnIndex = index;
